@@ -48,8 +48,9 @@
     </fieldset>
 
     <fieldset>
-      <legend>Date du DPE</legend>
-      <label class="lab"><input type="checkbox" id="filtre-recent"> Seulement les 30 derniers jours</label>
+      <legend>Année du DPE</legend>
+      <select id="filtre-annee"><option value="">Toutes les années</option></select>
+      <label class="lab" style="margin-top:8px"><input type="checkbox" id="filtre-recent"> Seulement les 30 derniers jours</label>
     </fieldset>
 
     <fieldset>
@@ -75,7 +76,7 @@ const couche = L.layerGroup().addTo(map);
 const rendu = L.canvas({ padding: 0.5 });
 
 let points = [];
-const etat = { dpe: new Set(ETIQUETTES), commune: "", recent: false, texte: "" };
+const etat = { dpe: new Set(ETIQUETTES), commune: "", annee: "", recent: false, texte: "" };
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
@@ -110,6 +111,7 @@ function afficher(ajusterVue) {
   const visibles = points.filter(p =>
     etat.dpe.has(p.e) &&
     (!etat.commune || p.c === etat.commune) &&
+    (!etat.annee || p.d.startsWith(etat.annee)) &&
     (!etat.recent || p.d >= limiteIso) &&
     (!t || p.a.toLowerCase().includes(t))
   );
@@ -142,6 +144,12 @@ function initFiltres() {
   const sel = document.getElementById("filtre-commune");
   for (const c of communes) sel.add(new Option(c, c));
   sel.addEventListener("change", () => { etat.commune = sel.value; afficher(true); });
+  // Une entrée par année présente dans les données (2027 apparaîtra toute seule), la plus récente en premier
+  const nb = {};
+  for (const p of points) { const a = p.d.slice(0, 4); if (a) nb[a] = (nb[a] || 0) + 1; }
+  const selAnnee = document.getElementById("filtre-annee");
+  for (const a of Object.keys(nb).sort().reverse()) selAnnee.add(new Option(`${a} (${nb[a]})`, a));
+  selAnnee.addEventListener("change", () => { etat.annee = selAnnee.value; afficher(true); });
   document.getElementById("filtre-recent").addEventListener("change", ev => { etat.recent = ev.target.checked; afficher(false); });
   document.getElementById("recherche").addEventListener("input", ev => { etat.texte = ev.target.value; afficher(false); });
 }
