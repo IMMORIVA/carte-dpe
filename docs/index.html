@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Carte des DPE - maisons</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root { --panel:#ffffff; --txt:#1f2937; --muted:#6b7280; --line:#e5e7eb; }
+  * { box-sizing: border-box; }
+  html, body { height:100%; margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:var(--txt); }
+  #app { display:flex; height:100%; }
+  #panel { width:290px; flex:none; background:var(--panel); border-right:1px solid var(--line); padding:14px; overflow:auto; }
+  #map { flex:1; }
+  h1 { font-size:17px; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:12px; margin-bottom:12px; }
+  fieldset { border:1px solid var(--line); border-radius:8px; margin:0 0 12px; padding:8px 10px; }
+  legend { font-size:12px; font-weight:600; color:var(--muted); padding:0 4px; }
+  .lab { display:flex; align-items:center; gap:6px; font-size:13px; margin:3px 0; cursor:pointer; }
+  .dot { width:12px; height:12px; border-radius:50%; display:inline-block; border:1px solid rgba(0,0,0,.25); }
+  .etiq { display:flex; flex-wrap:wrap; gap:4px 12px; }
+  select, input[type=search] { width:100%; padding:6px 8px; font-size:13px; border:1px solid var(--line); border-radius:6px; }
+  #compte { font-weight:600; font-size:14px; margin-bottom:10px; }
+  .pop b { font-weight:600; }
+  .pop a { color:#2563eb; }
+  @media (max-width: 700px) {
+    #app { flex-direction:column-reverse; }
+    #panel { width:100%; max-height:38%; border-right:none; border-top:1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="panel">
+    <h1>Maisons avec DPE</h1>
+    <div class="sub" id="maj">Chargement…</div>
+    <div id="compte"></div>
+
+    <fieldset>
+      <legend>Étiquette DPE</legend>
+      <div class="etiq" id="filtre-dpe"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Commune</legend>
+      <select id="filtre-commune"><option value="">Toutes</option></select>
+    </fieldset>
+
+    <fieldset>
+      <legend>Date du DPE</legend>
+      <label class="lab"><input type="checkbox" id="filtre-recent"> Seulement les 30 derniers jours</label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Rechercher une adresse</legend>
+      <input type="search" id="recherche" placeholder="ex. rue des Lilas">
+    </fieldset>
+
+    <div class="sub">Source : ADEME, base des DPE logements existants (depuis juillet 2021), Licence Ouverte. Un seul DPE par adresse : le plus récent.</div>
+  </div>
+  <div id="map"></div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const COULEURS = { A:"#2e7d32", B:"#7cb342", C:"#c0ca33", D:"#fdd835", E:"#fb8c00", F:"#e64a19", G:"#b71c1c", "":"#757575" };
+const ETIQUETTES = ["A","B","C","D","E","F","G"];
+
+const map = L.map("map", { preferCanvas: true }).setView([44.79, -0.47], 11);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19, attribution: "&copy; contributeurs OpenStreetMap"
+}).addTo(map);
+const couche = L.layerGroup().addTo(map);
+const rendu = L.canvas({ padding: 0.5 });
+
+let points = [];
+const etat = { dpe: new Set(ETIQUETTES), commune: "", recent: false, texte: "" };
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+}
+function ligne(label, valeur) {
+  return valeur ? `<b>${label} :</b> ${esc(valeur)}<br>` : "";
+}
+function dateFr(iso) {
+  const [y, m, d] = (iso || "").split("-");
+  return y ? `${d}/${m}/${y}` : "";
+}
+function popup(p) {
+  return `<div class="pop">
+    <b>${esc(p.a)}</b><br>
+    ${ligne("Date du DPE", dateFr(p.d))}
+    ${ligne("Étiquette DPE", p.e)}
+    ${ligne("Étiquette GES", p.g)}
+    ${ligne("Période de construction", p.p)}
+    ${p.y ? ligne("Année de construction", p.y) : ""}
+    ${p.s ? ligne("Surface habitable", p.s + " m²") : ""}
+    ${ligne("Chauffage (énergie)", p.h)}
+    ${ligne("Générateur", p.t)}
+    <a target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lon}">Ouvrir dans Google Maps</a>
+  </div>`;
+}
+
+function afficher(ajusterVue) {
+  couche.clearLayers();
+  const limite = new Date(); limite.setDate(limite.getDate() - 30);
+  const limiteIso = limite.toISOString().slice(0, 10);
+  const t = etat.texte.trim().toLowerCase();
+  const visibles = points.filter(p =>
+    etat.dpe.has(p.e) &&
+    (!etat.commune || p.c === etat.commune) &&
+    (!etat.recent || p.d >= limiteIso) &&
+    (!t || p.a.toLowerCase().includes(t))
+  );
+  for (const p of visibles) {
+    L.circleMarker([p.lat, p.lon], {
+      renderer: rendu, radius: 6, weight: 1, color: "#333",
+      fillColor: COULEURS[p.e] ?? COULEURS[""], fillOpacity: 0.9
+    }).bindPopup(popup(p)).addTo(couche);
+  }
+  document.getElementById("compte").textContent = `${visibles.length} maison(s) affichée(s)`;
+  if (ajusterVue && visibles.length) {
+    map.fitBounds(L.latLngBounds(visibles.map(p => [p.lat, p.lon])), { padding: [30, 30] });
+  }
+}
+
+function initFiltres() {
+  const zone = document.getElementById("filtre-dpe");
+  for (const e of ETIQUETTES) {
+    const l = document.createElement("label");
+    l.className = "lab";
+    l.innerHTML = `<input type="checkbox" checked data-e="${e}"><span class="dot" style="background:${COULEURS[e]}"></span>${e}`;
+    zone.appendChild(l);
+  }
+  zone.addEventListener("change", ev => {
+    const e = ev.target.dataset.e;
+    ev.target.checked ? etat.dpe.add(e) : etat.dpe.delete(e);
+    afficher(false);
+  });
+  const communes = [...new Set(points.map(p => p.c).filter(Boolean))].sort((a, b) => a.localeCompare(b, "fr"));
+  const sel = document.getElementById("filtre-commune");
+  for (const c of communes) sel.add(new Option(c, c));
+  sel.addEventListener("change", () => { etat.commune = sel.value; afficher(true); });
+  document.getElementById("filtre-recent").addEventListener("change", ev => { etat.recent = ev.target.checked; afficher(false); });
+  document.getElementById("recherche").addEventListener("input", ev => { etat.texte = ev.target.value; afficher(false); });
+}
+
+fetch("data.json?v=" + Date.now())
+  .then(r => { if (!r.ok) throw new Error("data.json introuvable"); return r.json(); })
+  .then(d => {
+    points = d.points;
+    const g = new Date(d.genere);
+    document.getElementById("maj").textContent =
+      "Mise à jour du " + g.toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" }) +
+      " · codes postaux " + d.codes_postaux.join(", ");
+    initFiltres();
+    afficher(true);
+  })
+  .catch(err => { document.getElementById("maj").textContent = "Erreur : " + err.message; });
+</script>
+</body>
+</html>
