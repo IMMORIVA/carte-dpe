@@ -19,6 +19,10 @@
   legend { font-size:12px; font-weight:600; color:var(--muted); padding:0 4px; }
   .lab { display:flex; align-items:center; gap:6px; font-size:13px; margin:4px 0; cursor:pointer; }
   .dot { width:13px; height:13px; border-radius:50%; display:inline-block; border:1px solid rgba(0,0,0,.3); flex:none; }
+  .raccourcis { display:flex; gap:12px; font-size:12px; margin-bottom:4px; }
+  .raccourcis a, .seul { color:var(--accent); text-decoration:none; }
+  .raccourcis a:hover, .seul:hover { text-decoration:underline; }
+  .seul { margin-left:auto; font-size:11px; }
   select, input[type=search], input[type=text], input[type=password], textarea {
     width:100%; padding:6px 8px; font-size:13px; font-family:inherit; border:1px solid var(--line); border-radius:6px; }
   button { font-family:inherit; font-size:13px; padding:6px 12px; border-radius:6px; border:1px solid var(--line); background:#f3f4f6; cursor:pointer; }
@@ -315,16 +319,33 @@ function normaliserCommunes(pts) {
 /* ---------- Filtres ---------- */
 function initFiltres() {
   const zs = document.getElementById("filtre-statut");
+  const raccourcis = document.createElement("div");
+  raccourcis.className = "raccourcis";
+  raccourcis.innerHTML = '<a href="#" data-tous="1">Tout afficher</a><a href="#" data-aucun="1">Tout masquer</a>';
+  zs.appendChild(raccourcis);
   for (const s of STATUTS) {
     const l = document.createElement("label");
     l.className = "lab";
-    l.innerHTML = `<input type="checkbox" checked data-s="${esc(s.id)}"><span class="dot" style="background:${s.couleur}"></span>${esc(s.nom)}<span id="n-${s.id || "aucun"}" style="color:#6b7280"></span>`;
+    l.innerHTML = `<input type="checkbox" checked data-s="${esc(s.id)}"><span class="dot" style="background:${s.couleur}"></span><span>${esc(s.nom)}<span id="n-${s.id || "aucun"}" style="color:#6b7280"></span></span><a href="#" class="seul" data-seul="${esc(s.id)}" title="Afficher uniquement ce statut">seul</a>`;
     zs.appendChild(l);
   }
+  const majStatuts = () => {
+    zs.querySelectorAll("input[data-s]").forEach(i => { i.checked = etat.statuts.has(i.dataset.s); });
+    afficher(false);
+  };
   zs.addEventListener("change", ev => {
     const id = ev.target.dataset.s;
+    if (id === undefined) return;
     ev.target.checked ? etat.statuts.add(id) : etat.statuts.delete(id);
     afficher(false);
+  });
+  zs.addEventListener("click", ev => {
+    const a = ev.target.closest("a"); if (!a) return;
+    ev.preventDefault();
+    if (a.dataset.seul !== undefined) etat.statuts = new Set([a.dataset.seul]);
+    else if (a.dataset.tous) etat.statuts = new Set(STATUTS.map(s => s.id));
+    else if (a.dataset.aucun) etat.statuts = new Set();
+    majStatuts();
   });
   const communes = [...new Set(points.map(p => p.c).filter(Boolean))].sort((a, b) => a.localeCompare(b, "fr"));
   const sel = document.getElementById("filtre-commune");
