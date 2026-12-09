@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Carte des DPE - maisons</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root { --panel:#ffffff; --txt:#1f2937; --muted:#6b7280; --line:#e5e7eb; --accent:#2563eb; }
+  * { box-sizing: border-box; }
+  html, body { height:100%; margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:var(--txt); }
+  #app { display:flex; height:100%; }
+  #panel { width:300px; flex:none; background:var(--panel); border-right:1px solid var(--line); padding:14px; overflow:auto; }
+  #map { flex:1; }
+  h1 { font-size:17px; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:12px; margin-bottom:12px; }
+  fieldset { border:1px solid var(--line); border-radius:8px; margin:0 0 12px; padding:8px 10px; }
+  legend { font-size:12px; font-weight:600; color:var(--muted); padding:0 4px; }
+  .lab { display:flex; align-items:center; gap:6px; font-size:13px; margin:4px 0; cursor:pointer; }
+  .dot { width:13px; height:13px; border-radius:50%; display:inline-block; border:1px solid rgba(0,0,0,.3); flex:none; }
+  .raccourcis { display:flex; gap:12px; font-size:12px; margin-bottom:4px; }
+  .raccourcis a, .seul { color:var(--accent); text-decoration:none; }
+  .raccourcis a:hover, .seul:hover { text-decoration:underline; }
+  .seul { margin-left:auto; font-size:11px; }
+  select, input[type=search], input[type=text], input[type=password], textarea {
+    width:100%; padding:6px 8px; font-size:13px; font-family:inherit; border:1px solid var(--line); border-radius:6px; }
+  button { font-family:inherit; font-size:13px; padding:6px 12px; border-radius:6px; border:1px solid var(--line); background:#f3f4f6; cursor:pointer; }
+  button.primaire { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.6; cursor:default; }
+  .ligne-btn { display:flex; gap:6px; margin-top:6px; }
+  #compte { font-weight:600; font-size:14px; margin-bottom:10px; }
+  #suivi-msg { font-size:12px; margin-top:6px; min-height:1em; }
+  .ok { color:#2e7d32; } .ko { color:#c62828; }
+  .pop { min-width:230px; }
+  .pop b { font-weight:600; }
+  .pop a { color:#2563eb; }
+  .pop .zone { border-top:1px solid var(--line); margin-top:8px; padding-top:8px; }
+  .pop label { display:block; font-weight:600; font-size:12px; margin:6px 0 3px; }
+  .pop textarea { min-height:70px; resize:vertical; }
+  .pop .pied { color:var(--muted); font-size:11px; margin-top:6px; }
+  @media (max-width: 700px) {
+    #app { flex-direction:column-reverse; }
+    #panel { width:100%; max-height:42%; border-right:none; border-top:1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="panel">
+    <h1>Maisons avec DPE</h1>
+    <div class="sub" id="maj">Chargement…</div>
+    <div id="compte"></div>
+
+    <fieldset>
+      <legend>Suivi clients</legend>
+      <div id="suivi-ui"></div>
+      <div id="suivi-msg"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Statut</legend>
+      <div id="filtre-statut"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Commune</legend>
+      <select id="filtre-commune"><option value="">Toutes</option></select>
+    </fieldset>
+
+    <fieldset>
+      <legend>Année du DPE</legend>
+      <select id="filtre-annee"><option value="">Toutes les années</option></select>
+      <label class="lab" style="margin-top:8px"><input type="checkbox" id="filtre-recent"> Seulement les 30 derniers jours</label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Rechercher (adresse ou note)</legend>
+      <input type="search" id="recherche" placeholder="ex. rue des Lilas">
+    </fieldset>
+
+    <div class="sub">Source : ADEME, base des DPE logements existants (depuis juillet 2021), Licence Ouverte. Un seul DPE par adresse : le plus récent.</div>
+  </div>
+  <div id="map"></div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="config.js"></script>
+<script>
+/* ====== RÉGLAGES : liste des statuts (id interne, texte affiché, couleur de l'épingle) ====== */
+const STATUTS = [
+  { id: "",       nom: "Pas encore démarché", couleur: "#9e9e9e" },
+  { id: "flyer",  nom: "Flyer déposé",        couleur: "#fb8c00" },
+  { id: "client", nom: "Déjà client",         couleur: "#2e7d32" },
+  { id: "autre",  nom: "En vente dans une autre agence", couleur: "#1976d2" },
+  { id: "vendu",  nom: "Vendu",               couleur: "#d32f2f" }
+];
+/* L'adresse du service de suivi vient de config.js (window.SUIVI_URL) */
+const SUIVI_URL = window.SUIVI_URL || "";
+
+const couleurDe = id => (STATUTS.find(s => s.id === id) || STATUTS[0]).couleur;
+function majCasesStatuts() {
+  document.querySelectorAll("#filtre-statut input[data-s]").forEach(i => { i.checked = etat.statuts.has(i.dataset.s); });
+}
+const nomDe = id => (STATUTS.find(s => s.id === id) || STATUTS[0]).nom;
+
+const map = L.map("map", { preferCanvas: true }).setView([44.79, -0.47], 11);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19, attribution: "&copy; contributeurs OpenStreetMap"
+}).addTo(map);
+const couche = L.layerGroup().addTo(map);
+const rendu = L.canvas({ padding: 0.5 });
+
+let points = [];
+let suivi = {};          // clé d'adresse -> { s: statut, n: notes, t: date, u: auteur }
+let connecte = false;
+let sale = false;        // vrai si un statut a changé : on redessine à la fermeture de la fenêtre
+// Au départ, seules les maisons grises (pas encore démarchées) sont affichées
+const etat = { statuts: new Set([""]), commune: "", annee: "", recent: false, texte: "" };
+
+/* ---------- Petits outils ---------- */
+function stockage(cle, valeur) {
+  try {
+    if (valeur === undefined) return localStorage.getItem(cle) || "";
+    if (valeur === null) localStorage.removeItem(cle); else localStorage.setItem(cle, valeur);
+  } catch (e) { return ""; }
+}
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+}
+function ligne(label, valeur) { return valeur ? `<b>${label} :</b> ${esc(valeur)}<br>` : ""; }
+function dateFr(iso) { const [y, m, d] = (iso || "").slice(0, 10).split("-"); return y ? `${d}/${m}/${y}` : ""; }
+function statutDe(p) { return (suivi[p.k] && suivi[p.k].s) || ""; }
+function message(texte, classe) {
+  const m = document.getElementById("suivi-msg"); m.textContent = texte || ""; m.className = classe || "";
+}
+
+/* ---------- Service de suivi (Google Sheet) ---------- */
+async function api(corps) {
+  const r = await fetch(SUIVI_URL, { method: "POST", body: JSON.stringify(corps) }); // texte brut : pas de pré-requête CORS
+  return r.json();
+}
+async function connecter(code, prenom, silencieux) {
+  if (!SUIVI_URL) return;
+  message("Connexion…");
+  try {
+    const r = await api({ action: "list", code });
+    if (!r.ok) { if (r.erreur === "code") { message("Code d'accès incorrect.", "ko"); stockage("suivi_code", null); } else message("Erreur du service.", "ko"); connecte = false; dessinerSuiviUI(); return; }
+    suivi = r.suivi || {};
+    connecte = true;
+    stockage("suivi_code", code); stockage("suivi_prenom", prenom || "");
+    message(silencieux ? "" : "Connecté ✓", "ok");
+    dessinerSuiviUI(); afficher(false);
+  } catch (e) {
+    connecte = false; dessinerSuiviUI();
+    message("Service injoignable (réseau ou adresse incorrecte).", "ko");
+  }
+}
+function dessinerSuiviUI() {
+  const z = document.getElementById("suivi-ui");
+  if (!SUIVI_URL) { z.innerHTML = '<div class="sub" style="margin:0">Le suivi n\'est pas encore configuré (fichier config.js).</div>'; return; }
+  if (!connecte) {
+    z.innerHTML = `<input type="password" id="code" placeholder="Code d'accès" autocomplete="current-password">
+      <input type="text" id="prenom" placeholder="Votre prénom" style="margin-top:6px">
+      <div class="ligne-btn"><button class="primaire" id="btn-conn">Se connecter</button></div>`;
+    document.getElementById("prenom").value = stockage("suivi_prenom");
+    const go = () => connecter(document.getElementById("code").value.trim(), document.getElementById("prenom").value.trim());
+    document.getElementById("btn-conn").onclick = go;
+    document.getElementById("code").addEventListener("keydown", e => { if (e.key === "Enter") go(); });
+  } else {
+    z.innerHTML = `<div style="font-size:13px">Connecté${stockage("suivi_prenom") ? " : " + esc(stockage("suivi_prenom")) : ""}</div>
+      <div class="ligne-btn"><button id="btn-actu">Actualiser</button><button id="btn-deco">Se déconnecter</button></div>`;
+    document.getElementById("btn-actu").onclick = () => connecter(stockage("suivi_code"), stockage("suivi_prenom"));
+    document.getElementById("btn-deco").onclick = () => { stockage("suivi_code", null); connecte = false; suivi = {}; message(""); dessinerSuiviUI(); afficher(false); };
+  }
+}
+
+/* ---------- Fenêtre au clic ---------- */
+function contenuPopup(p, marqueur) {
+  const div = document.createElement("div");
+  div.className = "pop";
+  div.innerHTML = `<b>${esc(p.a)}</b><br>
+    ${ligne("Date du DPE", dateFr(p.d))}${ligne("Étiquette DPE", p.e)}${ligne("Étiquette GES", p.g)}
+    ${ligne("Période de construction", p.p)}${p.y ? ligne("Année de construction", p.y) : ""}
+    ${p.s ? ligne("Surface habitable", p.s + " m²") : ""}${ligne("Chauffage (énergie)", p.h)}${ligne("Générateur", p.t)}
+    <a target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lon}">Ouvrir dans Google Maps</a>`;
+  const zone = document.createElement("div");
+  zone.className = "zone";
+  div.appendChild(zone);
+  if (!SUIVI_URL || !connecte) {
+    zone.innerHTML = '<div class="pied" style="margin:0">Connectez-vous (panneau « Suivi clients ») pour gérer le statut et les notes.</div>';
+    return div;
+  }
+  const cur = suivi[p.k] || { s: "", n: "", t: "", u: "" };
+  zone.innerHTML = `<label>Statut <span style="font-weight:400;color:#6b7280">(aucune case = gris)</span></label><div class="f-statut">${STATUTS.filter(s => s.id !== "").map(s => `<label style="display:flex;align-items:center;gap:6px;font-weight:400;font-size:13px;margin:3px 0;cursor:pointer"><input type="checkbox" data-st="${esc(s.id)}"><span class="dot" style="background:${s.couleur}"></span>${esc(s.nom)}</label>`).join("")}</div>
+    <label>Notes</label><textarea class="f-notes" maxlength="2000" placeholder="Ex. rappeler en janvier, propriétaire absent…"></textarea>
+    <div class="ligne-btn"><button class="primaire f-save">Enregistrer</button></div>
+    <div class="pied f-msg"></div>`;
+  const cases = [...zone.querySelectorAll("input[data-st]")], ta = zone.querySelector(".f-notes"), btn = zone.querySelector(".f-save"), msg = zone.querySelector(".f-msg");
+  let statut = cur.s;                         // une seule case cochée à la fois ; aucune = gris
+  const montrerStatut = () => cases.forEach(c => { c.checked = c.dataset.st === statut; });
+  montrerStatut(); ta.value = cur.n;
+  const info = c => c.t ? `Dernière modification : ${dateFr(c.t)}${c.u ? " par " + esc(c.u) : ""}` : "";
+  msg.innerHTML = info(cur);
+  for (const ev of ["keydown", "keyup", "keypress", "dblclick"]) ta.addEventListener(ev, e => e.stopPropagation());
+  for (const c of cases) c.addEventListener("change", () => { statut = c.checked ? c.dataset.st : ""; montrerStatut(); enregistrer(); });
+  const enregistrer = async () => {
+    btn.disabled = true; msg.className = "pied f-msg"; msg.textContent = "Enregistrement…";
+    const prenom = stockage("suivi_prenom");
+    try {
+      const r = await api({ action: "save", code: stockage("suivi_code"), cle: p.k, statut: statut, notes: ta.value, auteur: prenom });
+      if (!r.ok) throw new Error(r.erreur || "erreur");
+      suivi[p.k] = { s: statut, n: ta.value, t: r.t, u: prenom };
+      marqueur.setStyle({ fillColor: couleurDe(statut) });
+      etat.statuts.add(statut);      // la couleur choisie reste visible sur la carte
+      majCasesStatuts();
+      sale = true;
+      msg.className = "pied f-msg ok"; msg.innerHTML = "Enregistré ✓ " + info(suivi[p.k]);
+    } catch (e) {
+      statut = (suivi[p.k] || { s: "" }).s; montrerStatut();   // retour à l'état réellement enregistré
+      msg.className = "pied f-msg ko";
+      msg.textContent = e.message === "code" ? "Code d'accès refusé : reconnectez-vous." : "Échec de l'enregistrement, réessayez.";
+    }
+    btn.disabled = false;
+  };
+  btn.onclick = enregistrer;
+  return div;
+}
+
+/* ---------- Affichage ---------- */
+function afficher(ajusterVue) {
+  couche.clearLayers();
+  const limite = new Date(); limite.setDate(limite.getDate() - 30);
+  const limiteIso = limite.toISOString().slice(0, 10);
+  const t = etat.texte.trim().toLowerCase();
+  const compte = {};
+  const visibles = points.filter(p => {
+    const st = statutDe(p);
+    compte[st] = (compte[st] || 0) + 1;
+    return etat.statuts.has(st) &&
+      (!etat.commune || p.c === etat.commune) &&
+      (!etat.annee || p.d.startsWith(etat.annee)) &&
+      (!etat.recent || p.d >= limiteIso) &&
+      (!t || (p.a + " " + ((suivi[p.k] || {}).n || "")).toLowerCase().includes(t));
+  });
+  for (const p of visibles) {
+    const m = L.circleMarker([p.lat, p.lon], {
+      renderer: rendu, radius: 7, weight: 1.5, color: "#222",
+      fillColor: couleurDe(statutDe(p)), fillOpacity: 0.95
+    });
+    m.bindPopup(() => contenuPopup(p, m), { maxWidth: 320 });
+    m.on("popupclose", () => { if (sale) { sale = false; afficher(false); } });
+    m.addTo(couche);
+  }
+  document.getElementById("compte").textContent = `${visibles.length} maison(s) affichée(s)`;
+  for (const s of STATUTS) {
+    const el = document.getElementById("n-" + (s.id || "aucun"));
+    if (el) el.textContent = ` (${compte[s.id] || 0})`;
+  }
+  if (ajusterVue && visibles.length) map.fitBounds(L.latLngBounds(visibles.map(p => [p.lat, p.lon])), { padding: [30, 30] });
+}
+
+/* ---------- Nettoyage des noms de commune (variantes d'écriture, accents cassés) ---------- */
+const REPARATIONS = [
+  ["Å“","œ"],["Å’","Œ"],["Ã©","é"],["Ã¨","è"],["Ãª","ê"],["Ã«","ë"],["Ã®","î"],["Ã¯","ï"],
+  ["Ã´","ô"],["Ã»","û"],["Ã¹","ù"],["Ã¢","â"],["Ã§","ç"],["Ã‰","É"],["Ã€","À"],["Ã ","à"],["Ã ","é"]
+];
+function repare(t) {
+  let s = String(t ?? "");
+  for (const [a, b] of REPARATIONS) s = s.split(a).join(b);
+  return s.replace(/[ÃÂÅ�]/g, "");
+}
+function cle(t) {
+  return repare(t).toLowerCase().replace(/œ/g, "oe").replace(/æ/g, "ae")
+    .normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z]/g, "");
+}
+function distance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++)
+    for (let j = 1; j <= b.length; j++)
+      d[i][j] = Math.min(d[i-1][j] + 1, d[i][j-1] + 1, d[i-1][j-1] + (a[i-1] === b[j-1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+function normaliserCommunes(pts) {
+  const parCp = {};
+  for (const p of pts) {
+    const m = repare(p.a).match(/^(.*\b\d{5})\s+(.+)$/);
+    p._pre = m ? m[1] : null;
+    p._com = m ? m[2].trim() : repare(p.c).trim();
+    (parCp[p.cp] ??= []).push(p);
+  }
+  for (const liste of Object.values(parCp)) {
+    const variantes = {};
+    for (const p of liste) {
+      const k = cle(p._com); if (!k) continue;
+      (variantes[k] ??= {})[p._com] = (variantes[k][p._com] || 0) + 1;
+    }
+    const total = k => Object.values(variantes[k]).reduce((a, b) => a + b, 0);
+    const cles = Object.keys(variantes).sort((a, b) => total(b) - total(a));
+    const parent = {};
+    for (const k of cles) {
+      parent[k] = k;
+      for (const g of cles) {
+        if (g === k || parent[g] !== g || total(g) < total(k)) continue;
+        if (distance(k, g) <= Math.min(2, Math.floor(Math.max(k.length, g.length) / 5))) { parent[k] = g; break; }
+      }
+    }
+    const groupes = {};
+    for (const k of cles) {
+      let r = k; while (parent[r] !== r) r = parent[r];
+      for (const [ecr, n] of Object.entries(variantes[k])) (groupes[r] ??= []).push({ ecr, n, k });
+    }
+    const nom = {};
+    for (const vs of Object.values(groupes)) {
+      const kmax = Math.max(...vs.map(v => v.k.length));
+      const score = v => [v.k.length === kmax ? 1 : 0, v.ecr === v.ecr.toUpperCase() ? 0 : 1, (v.ecr.match(/[^\x00-\x7f]/g) || []).length, v.n];
+      vs.sort((a, b) => { const x = score(a), y = score(b); for (let i = 0; i < 4; i++) if (x[i] !== y[i]) return y[i] - x[i]; return 0; });
+      for (const v of vs) nom[v.k] = vs[0].ecr;
+    }
+    for (const p of liste) {
+      const c = nom[cle(p._com)] || p._com;
+      p.c = c;
+      if (p._pre) p.a = `${p._pre} ${c}`;
+      delete p._pre; delete p._com;
+    }
+  }
+}
+
+/* ---------- Filtres ---------- */
+function initFiltres() {
+  const zs = document.getElementById("filtre-statut");
+  const raccourcis = document.createElement("div");
+  raccourcis.className = "raccourcis";
+  raccourcis.innerHTML = '<a href="#" data-tous="1">Tout afficher</a><a href="#" data-aucun="1">Tout masquer</a>';
+  zs.appendChild(raccourcis);
+  for (const s of STATUTS) {
+    const l = document.createElement("label");
+    l.className = "lab";
+    l.innerHTML = `<input type="checkbox" ${s.id === "" ? "checked" : ""} data-s="${esc(s.id)}"><span class="dot" style="background:${s.couleur}"></span><span>${esc(s.nom)}<span id="n-${s.id || "aucun"}" style="color:#6b7280"></span></span><a href="#" class="seul" data-seul="${esc(s.id)}" title="Afficher uniquement ce statut">seul</a>`;
+    zs.appendChild(l);
+  }
+  const majStatuts = () => { majCasesStatuts(); afficher(false); };
+  zs.addEventListener("change", ev => {
+    const id = ev.target.dataset.s;
+    if (id === undefined) return;
+    ev.target.checked ? etat.statuts.add(id) : etat.statuts.delete(id);
+    afficher(false);
+  });
+  zs.addEventListener("click", ev => {
+    const a = ev.target.closest("a"); if (!a) return;
+    ev.preventDefault();
+    if (a.dataset.seul !== undefined) etat.statuts = new Set([a.dataset.seul]);
+    else if (a.dataset.tous) etat.statuts = new Set(STATUTS.map(s => s.id));
+    else if (a.dataset.aucun) etat.statuts = new Set();
+    majStatuts();
+  });
+  const communes = [...new Set(points.map(p => p.c).filter(Boolean))].sort((a, b) => a.localeCompare(b, "fr"));
+  const sel = document.getElementById("filtre-commune");
+  for (const c of communes) sel.add(new Option(c, c));
+  sel.addEventListener("change", () => { etat.commune = sel.value; afficher(true); });
+  const nb = {};
+  for (const p of points) { const a = p.d.slice(0, 4); if (a) nb[a] = (nb[a] || 0) + 1; }
+  const selAnnee = document.getElementById("filtre-annee");
+  for (const a of Object.keys(nb).sort().reverse()) selAnnee.add(new Option(`${a} (${nb[a]})`, a));
+  selAnnee.addEventListener("change", () => { etat.annee = selAnnee.value; afficher(true); });
+  document.getElementById("filtre-recent").addEventListener("change", ev => { etat.recent = ev.target.checked; afficher(false); });
+  document.getElementById("recherche").addEventListener("input", ev => { etat.texte = ev.target.value; afficher(false); });
+}
+
+/* ---------- Démarrage ---------- */
+fetch("data.json?v=" + Date.now())
+  .then(r => { if (!r.ok) throw new Error("data.json introuvable"); return r.json(); })
+  .then(d => {
+    points = d.points;
+    // Clé du suivi : l'adresse telle que publiée, sans accents ni ponctuation (avant nettoyage des communes)
+    for (const p of points) p.k = repare(p.a).toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]/g, "");
+    normaliserCommunes(points);
+    const g = new Date(d.genere);
+    document.getElementById("maj").textContent =
+      "Mise à jour du " + g.toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" }) +
+      " · codes postaux " + d.codes_postaux.join(", ");
+    initFiltres();
+    dessinerSuiviUI();
+    afficher(true);
+    if (SUIVI_URL && stockage("suivi_code")) connecter(stockage("suivi_code"), stockage("suivi_prenom"), true);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden && connecte) connecter(stockage("suivi_code"), stockage("suivi_prenom"), true); });
+  })
+  .catch(err => { document.getElementById("maj").textContent = "Erreur : " + err.message; });
+</script>
+</body>
+</html>
