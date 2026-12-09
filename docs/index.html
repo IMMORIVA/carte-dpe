@@ -119,8 +119,19 @@ const fonds = {
 };
 const fondChoisi = stockage("fond_carte");
 (fonds[fondChoisi] || fonds["Plan"]).addTo(map);
-L.control.layers(fonds, null, { position: "topright", collapsed: true }).addTo(map);
+/* Calque superposable : parcelles cadastrales (Parcellaire Express, IGN) */
+const NOM_CADASTRE = "Parcelles cadastrales";
+const superpositions = {
+  [NOM_CADASTRE]: L.tileLayer.wms("https://data.geopf.fr/wms-r/wms", {
+    layers: "CADASTRALPARCELS.PARCELLAIRE_EXPRESS", version: "1.3.0", format: "image/png",
+    transparent: true, maxZoom: 19, attribution: "Parcellaire Express &copy; IGN"
+  })
+};
+if (stockage("cadastre") === "1") superpositions[NOM_CADASTRE].addTo(map);
+L.control.layers(fonds, superpositions, { position: "topright", collapsed: true }).addTo(map);
 map.on("baselayerchange", e => stockage("fond_carte", e.name));
+map.on("overlayadd", e => { if (e.name === NOM_CADASTRE) stockage("cadastre", "1"); });
+map.on("overlayremove", e => { if (e.name === NOM_CADASTRE) stockage("cadastre", "0"); });
 const couche = L.layerGroup().addTo(map);
 const rendu = L.canvas({ padding: 0.5 });
 
