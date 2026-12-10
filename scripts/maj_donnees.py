@@ -11,16 +11,16 @@ erreur et NE TOUCHE PAS au fichier existant (la carte garde ses anciennes donné
 
 Dépendances : pip install -r requirements.txt
 """
+import codecs
 import csv
-import gzip
 import hashlib
-import io
 import json
 import os
 import re
 import sys
 import time
 import unicodedata
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -164,16 +164,46 @@ def ressources_dvf() -> dict[int, dict]:
     return par_annee
 
 
+def _octets(r):
+    """Octets du fichier, décompressés au fil de l'eau s'il est au format gzip (même en plusieurs blocs)."""
+    gz, d = None, None
+    for morceau in r.iter_content(chunk_size=1 << 20):
+        if gz is None:
+            gz = morceau[:2] == b"\x1f\x8b"
+            d = zlib.decompressobj(16 + zlib.MAX_WBITS) if gz else None
+        if not gz:
+            yield morceau
+            continue
+        while morceau:
+            yield d.decompress(morceau)
+            if d.eof:
+                morceau, d = d.unused_data, zlib.decompressobj(16 + zlib.MAX_WBITS)
+            else:
+                morceau = b""
+
+
+def _lignes_texte(r):
+    """Lignes de texte (UTF-8) prêtes pour csv.DictReader, sans jamais charger le fichier entier en mémoire."""
+    decodeur = codecs.getincrementaldecoder("utf-8-sig")()
+    reste = ""
+    for octets in _octets(r):
+        reste += decodeur.decode(octets)
+        lignes = reste.split("\n")
+        reste = lignes.pop()
+        for ligne in lignes:
+            yield ligne + "\n"
+    reste += decodeur.decode(b"", final=True)
+    if reste:
+        yield reste
+
+
 def lire_dvf(url: str, annee: int) -> list[dict]:
     """Lit un fichier DVF national en continu et garde les ventes qui touchent nos codes postaux
     (toutes les lignes de ces ventes : une vente peut déborder sur une commune voisine)."""
     gardees, groupe, garde, courant = [], [], False, None
     with requests.get(url, stream=True, timeout=(30, 600), headers=UA, allow_redirects=True) as r:
         r.raise_for_status()
-        tampon = io.BufferedReader(r.raw, buffer_size=1 << 20)
-        flux = gzip.GzipFile(fileobj=tampon) if tampon.peek(2)[:2] == b"\x1f\x8b" else tampon
-        texte = io.TextIOWrapper(flux, encoding="utf-8-sig", newline="")
-        for l in csv.DictReader(texte):
+        for l in csv.DictReader(_lignes_texte(r)):
             if l.get("id_mutation") != courant:      # les lignes d'une même vente se suivent dans le fichier
                 if garde:
                     gardees.extend(groupe)
@@ -187,7 +217,9 @@ def lire_dvf(url: str, annee: int) -> list[dict]:
 
 
 def telecharger_dvf(annee: int, ressource: dict) -> list[dict]:
-    urls = [ressource.get("url"), f"https://www.data.gouv.fr/fr/datasets/r/{ressource.get('id')}"]
+    urls = [ressource.get("url")]
+    if ressource.get("id"):
+        urls.append(f"https://www.data.gouv.fr/fr/datasets/r/{ressource['id']}")   # adresse de secours (redirige vers le dernier fichier)
     derniere = None
     for tentative in range(3):
         for url in [u for u in urls if u]:
