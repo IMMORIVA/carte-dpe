@@ -19,6 +19,12 @@
   legend { font-size:12px; font-weight:600; color:var(--muted); padding:0 4px; }
   .lab { display:flex; align-items:center; gap:6px; font-size:13px; margin:4px 0; cursor:pointer; }
   .dot { width:13px; height:13px; border-radius:50%; display:inline-block; border:1px solid rgba(0,0,0,.3); flex:none; }
+  details.multi { border:1px solid var(--line); border-radius:6px; background:#fff; }
+  details.multi summary { padding:6px 8px; font-size:13px; cursor:pointer; list-style:none; display:flex; justify-content:space-between; gap:8px; }
+  details.multi summary::after { content:"▾"; color:var(--muted); }
+  details.multi[open] summary::after { content:"▴"; }
+  .multi-liste { max-height:220px; overflow:auto; padding:2px 8px 8px; border-top:1px solid var(--line); }
+  .multi-effacer { display:inline-block; margin:6px 0 2px; font-size:12px; color:var(--accent); text-decoration:none; }
   .raccourcis { display:flex; gap:12px; font-size:12px; margin-bottom:4px; }
   .raccourcis a, .seul { color:var(--accent); text-decoration:none; }
   .raccourcis a:hover, .seul:hover { text-decoration:underline; }
@@ -65,13 +71,20 @@
 
     <fieldset>
       <legend>Commune</legend>
-      <select id="filtre-commune"><option value="">Toutes</option></select>
+      <div id="filtre-commune"></div>
     </fieldset>
 
     <fieldset>
       <legend>Année du DPE</legend>
-      <select id="filtre-annee"><option value="">Toutes les années</option></select>
+      <div id="filtre-annee"></div>
       <label class="lab" style="margin-top:8px"><input type="checkbox" id="filtre-recent"> Seulement les 30 derniers jours</label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Ventes de maisons (DVF)</legend>
+      <label class="lab"><input type="checkbox" id="vente-afficher"><span class="dot" style="background:#fff;border:3px solid #6a1b9a;width:15px;height:15px"></span>Afficher les ventes</label>
+      <div id="vente-annee" style="margin-top:6px"></div>
+      <div class="sub" id="vente-info" style="margin:6px 0 0"></div>
     </fieldset>
 
     <fieldset>
@@ -79,7 +92,7 @@
       <input type="search" id="recherche" placeholder="ex. rue des Lilas">
     </fieldset>
 
-    <div class="sub">Source : ADEME, base des DPE logements existants (depuis juillet 2021), Licence Ouverte. Un seul DPE par adresse : le plus récent.</div>
+    <div class="sub">Sources : ADEME (DPE logements existants, depuis juillet 2021) ; DGFiP / Etalab (ventes DVF). Licence Ouverte. Un seul DPE par adresse : le plus récent.</div>
   </div>
   <div id="map"></div>
 </div>
@@ -134,13 +147,53 @@ map.on("overlayadd", e => { if (e.name === NOM_CADASTRE) stockage("cadastre", "1
 map.on("overlayremove", e => { if (e.name === NOM_CADASTRE) stockage("cadastre", "0"); });
 const couche = L.layerGroup().addTo(map);
 const rendu = L.canvas({ padding: 0.5 });
+// Les ventes DVF sont dessinées sous les épingles des DPE
+map.createPane("ventes").style.zIndex = 390;
+const renduVentes = L.canvas({ pane: "ventes", padding: 0.5 });
+const coucheVentes = L.layerGroup();
+let ventes = [];
+let indexVentes = new Map();   // "code postal|numéro" -> ventes à ce numéro
+const etatV = { afficher: false, annees: new Set() };   // ensemble vide = toutes les années
+
+/* Liste déroulante à choix multiples (cases à cocher). Aucune case cochée = pas de filtre. */
+function multiChoix(zone, options, texteTous, auChangement) {
+  const selection = new Set();
+  zone.innerHTML = '<details class="multi"><summary></summary><div class="multi-liste"><a href="#" class="multi-effacer">Tout effacer</a></div></details>';
+  const resume = zone.querySelector("summary"), liste = zone.querySelector(".multi-liste");
+  const majResume = () => {
+    const noms = options.filter(o => selection.has(o.valeur)).map(o => o.nom || o.libelle);
+    resume.textContent = !noms.length ? texteTous : noms.length <= 2 ? noms.join(", ") : `${noms.length} sélectionnés`;
+  };
+  for (const o of options) {
+    const l = document.createElement("label");
+    l.className = "lab";
+    l.innerHTML = `<input type="checkbox" value="${esc(o.valeur)}"><span>${esc(o.libelle)}</span>`;
+    liste.appendChild(l);
+  }
+  liste.addEventListener("change", ev => {
+    ev.target.checked ? selection.add(ev.target.value) : selection.delete(ev.target.value);
+    majResume(); auChangement(selection);
+  });
+  zone.querySelector(".multi-effacer").addEventListener("click", ev => {
+    ev.preventDefault();
+    selection.clear(); liste.querySelectorAll("input").forEach(i => { i.checked = false; });
+    majResume(); auChangement(selection);
+  });
+  majResume();
+  return selection;
+}
+function optionsAnnees(dates) {
+  const nb = {};
+  for (const d of dates) { const a = d.slice(0, 4); if (a) nb[a] = (nb[a] || 0) + 1; }
+  return Object.keys(nb).sort().reverse().map(a => ({ valeur: a, libelle: `${a} (${nb[a]})`, nom: a }));
+}
 
 let points = [];
 let suivi = {};          // clé d'adresse -> { s: statut, n: notes, t: date, u: auteur }
 let connecte = false;
 let sale = false;        // vrai si un statut a changé : on redessine à la fermeture de la fenêtre
 // Au départ, seules les maisons grises (pas encore démarchées) sont affichées
-const etat = { statuts: new Set([""]), commune: "", annee: "", recent: false, texte: "" };
+const etat = { statuts: new Set([""]), communes: new Set(), annees: new Set(), recent: false, texte: "" };
 
 /* ---------- Petits outils ---------- */
 function stockage(cle, valeur) {
@@ -207,7 +260,7 @@ function contenuPopup(p, marqueur) {
     ${ligne("Date du DPE", dateFr(p.d))}${ligne("Étiquette DPE", p.e)}${ligne("Étiquette GES", p.g)}
     ${ligne("Période de construction", p.p)}${p.y ? ligne("Année de construction", p.y) : ""}
     ${p.s ? ligne("Surface habitable", p.s + " m²") : ""}${ligne("Chauffage (énergie)", p.h)}${ligne("Générateur", p.t)}
-    <a target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lon}">Ouvrir dans Google Maps</a>`;
+    ${ligneVenteDpe(p)}<a target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lon}">Ouvrir dans Google Maps</a>`;
   const zone = document.createElement("div");
   zone.className = "zone";
   div.appendChild(zone);
@@ -251,6 +304,77 @@ function contenuPopup(p, marqueur) {
   return div;
 }
 
+/* ---------- Ventes DVF ---------- */
+const euro = n => n == null ? "" : Math.round(n).toLocaleString("fr-FR") + " €";
+const MOTS_VIDES = new Set(["rue","chemin","avenue","route","allee","impasse","les","des","del","dit","lieu","cours","place","bis","ter"]);
+function texteSimple(s) {
+  return repare(s).toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+}
+function motsRue(s) { return new Set(texteSimple(s).split(" ").filter(w => w.length >= 3 && !MOTS_VIDES.has(w))); }
+function metres(a, b) {
+  const dx = (a.lon - b.lon) * Math.cos(a.lat * Math.PI / 180) * 111320, dy = (a.lat - b.lat) * 110540;
+  return Math.hypot(dx, dy);
+}
+function prixM2(v) { return v.s && v.n === 1 ? Math.round(v.p / v.s) : null; }
+
+function htmlVente(v) {
+  const m2 = prixM2(v);
+  return `<div class="pop"><b>Vente du ${dateFr(v.d)}</b><br>
+    <b>Prix :</b> ${euro(v.p)}${m2 ? " (" + m2.toLocaleString("fr-FR") + " €/m² bâti)" : ""}<br>
+    ${v.n > 1 ? `<b>Vente groupée :</b> ${v.n} maisons<br>` : ""}
+    ${v.s ? ligne("Surface bâtie", v.s + " m²") : ""}${v.r ? ligne("Pièces", v.r) : ""}${v.t ? ligne("Terrain", v.t + " m²") : ""}
+    ${ligne("Adresse", [v.a, v.cp, v.c].filter(Boolean).join(" "))}
+    <div class="pied">Source : DVF (DGFiP). Prix net vendeur, hors frais.</div></div>`;
+}
+// Vente connue pour une maison de la carte : même numéro, même code postal, rue qui ressemble, à moins de 250 m
+function venteDe(p) {
+  const m = repare(p.a).match(/^(\d+)\b(.*?)\s+\d{5}\b/);
+  if (!m) return null;
+  const rue = motsRue(m[2]);
+  if (!rue.size) return null;
+  const cands = (indexVentes.get(p.cp + "|" + parseInt(m[1], 10)) || []).filter(v =>
+    metres(p, v) <= 250 && [...motsRue(v.a.replace(/^\d+\s*[A-Za-z]?\s+/, ""))].some(w => rue.has(w)));
+  cands.sort((a, b) => b.d.localeCompare(a.d));
+  return cands[0] || null;
+}
+function ligneVenteDpe(p) {
+  const v = venteDe(p);
+  if (!v) return "";
+  const m2 = prixM2(v);
+  return `<b>Vente connue (DVF) :</b> ${dateFr(v.d)} · ${euro(v.p)}${m2 ? " · " + m2.toLocaleString("fr-FR") + " €/m²" : ""}<br>`;
+}
+function afficherVentes() {
+  coucheVentes.clearLayers();
+  if (!etatV.afficher) { map.removeLayer(coucheVentes); return; }
+  const liste = ventes.filter(v => !etatV.annees.size || etatV.annees.has(v.d.slice(0, 4)));
+  for (const v of liste) {
+    L.circleMarker([v.lat, v.lon], { renderer: renduVentes, radius: 5, weight: 2.5, color: "#6a1b9a", fillColor: "#ffffff", fillOpacity: 0.9 })
+      .bindPopup(() => htmlVente(v), { maxWidth: 300 }).addTo(coucheVentes);
+  }
+  coucheVentes.addTo(map);
+  document.getElementById("vente-info").textContent =
+    `${liste.length} vente(s) affichée(s). Source DVF, mise à jour en avril et en octobre.`;
+}
+function initVentes() {
+  indexVentes = new Map();
+  for (const v of ventes) {
+    if (v.u == null) continue;
+    const k = v.cp + "|" + v.u;
+    if (!indexVentes.has(k)) indexVentes.set(k, []);
+    indexVentes.get(k).push(v);
+  }
+  const info = document.getElementById("vente-info"), caseV = document.getElementById("vente-afficher"), zoneV = document.getElementById("vente-annee");
+  if (!ventes.length) {
+    caseV.disabled = true; zoneV.style.opacity = ".5"; zoneV.style.pointerEvents = "none";
+    info.textContent = "Aucune vente disponible pour l'instant (elles apparaissent après la prochaine mise à jour).";
+    return;
+  }
+  etatV.annees = multiChoix(zoneV, optionsAnnees(ventes.map(v => v.d)), "Toutes les années", () => afficherVentes());
+  const dates = ventes.map(v => v.d).sort();
+  info.textContent = `${ventes.length} ventes de maisons du ${dateFr(dates[0])} au ${dateFr(dates[dates.length - 1])}.`;
+  caseV.addEventListener("change", () => { etatV.afficher = caseV.checked; afficherVentes(); });
+}
+
 /* ---------- Affichage ---------- */
 function afficher(ajusterVue) {
   couche.clearLayers();
@@ -262,8 +386,8 @@ function afficher(ajusterVue) {
     const st = statutDe(p);
     compte[st] = (compte[st] || 0) + 1;
     return etat.statuts.has(st) &&
-      (!etat.commune || p.c === etat.commune) &&
-      (!etat.annee || p.d.startsWith(etat.annee)) &&
+      (!etat.communes.size || etat.communes.has(p.c)) &&
+      (!etat.annees.size || etat.annees.has(p.d.slice(0, 4))) &&
       (!etat.recent || p.d >= limiteIso) &&
       (!t || (p.a + " " + ((suivi[p.k] || {}).n || "")).toLowerCase().includes(t));
   });
@@ -380,14 +504,10 @@ function initFiltres() {
     majStatuts();
   });
   const communes = [...new Set(points.map(p => p.c).filter(Boolean))].sort((a, b) => a.localeCompare(b, "fr"));
-  const sel = document.getElementById("filtre-commune");
-  for (const c of communes) sel.add(new Option(c, c));
-  sel.addEventListener("change", () => { etat.commune = sel.value; afficher(true); });
-  const nb = {};
-  for (const p of points) { const a = p.d.slice(0, 4); if (a) nb[a] = (nb[a] || 0) + 1; }
-  const selAnnee = document.getElementById("filtre-annee");
-  for (const a of Object.keys(nb).sort().reverse()) selAnnee.add(new Option(`${a} (${nb[a]})`, a));
-  selAnnee.addEventListener("change", () => { etat.annee = selAnnee.value; afficher(true); });
+  etat.communes = multiChoix(document.getElementById("filtre-commune"),
+    communes.map(c => ({ valeur: c, libelle: c })), "Toutes les communes", () => afficher(true));
+  etat.annees = multiChoix(document.getElementById("filtre-annee"),
+    optionsAnnees(points.map(p => p.d)), "Toutes les années", () => afficher(true));
   document.getElementById("filtre-recent").addEventListener("change", ev => { etat.recent = ev.target.checked; afficher(false); });
   document.getElementById("recherche").addEventListener("input", ev => { etat.texte = ev.target.value; afficher(false); });
 }
@@ -404,7 +524,9 @@ fetch("data.json?v=" + Date.now())
     document.getElementById("maj").textContent =
       "Mise à jour du " + g.toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" }) +
       " · codes postaux " + d.codes_postaux.join(", ");
+    ventes = d.ventes || [];
     initFiltres();
+    initVentes();
     dessinerSuiviUI();
     afficher(true);
     if (SUIVI_URL && stockage("suivi_code")) connecter(stockage("suivi_code"), stockage("suivi_prenom"), true);
