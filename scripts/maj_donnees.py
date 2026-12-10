@@ -13,8 +13,10 @@ Dépendances : pip install -r requirements.txt
 """
 import csv
 import gzip
+import hashlib
 import io
 import json
+import os
 import re
 import sys
 import time
@@ -136,8 +138,11 @@ def construire_points(lignes: list[dict], codes: list[str]) -> list[dict]:
 # Source : https://www.data.gouv.fr/datasets/demandes-de-valeurs-foncieres-geolocalisees (Licence Ouverte)
 # Mise à jour par la DGFiP en avril et en octobre ; Alsace, Moselle et Mayotte absents.
 # ---------------------------------------------------------------------------
-DVF_URL = "https://files.data.gouv.fr/geo-dvf/latest/csv/{annee}/departements/{dep}.csv.gz"
-ANNEES_DVF = range(2021, datetime.now().year + 1)
+# Les fichiers sont nationaux, un par année (« DVF 2022 », …, « DVF 2026 (1er semestre) »), ~600 Mo au total.
+# L'ancien découpage par département (files.data.gouv.fr/geo-dvf/latest/csv/...) a été supprimé par le producteur.
+# On retrouve les adresses actuelles via l'API de data.gouv.fr (l'identifiant du jeu de données, lui, est stable).
+DVF_DATASET_API = "https://www.data.gouv.fr/api/1/datasets/5cc1b94a634f4165e96436c1/"
+UA = {"User-Agent": "carte-dpe/1.0 (mise a jour hebdomadaire)"}
 
 
 def _norm(s) -> str:
@@ -145,30 +150,54 @@ def _norm(s) -> str:
     return s.strip()
 
 
-def telecharger_dvf(annee: int) -> list[dict]:
-    """Lignes DVF d'une année pour nos codes postaux ([] si le fichier de l'année n'existe pas)."""
-    url = DVF_URL.format(annee=annee, dep=DEPARTEMENT)
-    for tentative in range(4):
-        try:
-            r = requests.get(url, timeout=300, headers={"User-Agent": "carte-dpe/1.0"})
-            if r.status_code == 404:
-                print(f"  DVF {annee} : fichier absent (404), ignoré")
-                return []
-            if r.status_code == 200:
-                break
-            print(f"  DVF {annee} : HTTP {r.status_code}, nouvelle tentative…", file=sys.stderr)
-        except requests.RequestException as e:
-            print(f"  DVF {annee} : erreur réseau ({e}), nouvelle tentative…", file=sys.stderr)
-        time.sleep(2 ** tentative)
-    else:
-        raise RuntimeError(f"DVF {annee} : téléchargement impossible ({url})")
-    brut = r.content
-    if brut[:2] == b"\x1f\x8b":
-        brut = gzip.decompress(brut)
-    toutes = list(csv.DictReader(io.StringIO(brut.decode("utf-8-sig"))))
-    # on garde TOUTES les lignes des ventes qui touchent nos codes postaux (une vente peut déborder sur une commune voisine)
-    ids = {l.get("id_mutation") for l in toutes if l.get("code_postal") in CODES_POSTAUX}
-    return [l for l in toutes if l.get("id_mutation") in ids]
+def ressources_dvf() -> dict[int, dict]:
+    """Une ressource (fichier) par année, d'après le catalogue data.gouv.fr."""
+    r = requests.get(DVF_DATASET_API, timeout=60, headers=UA)
+    r.raise_for_status()
+    par_annee = {}
+    for x in r.json().get("resources", []):
+        titre = x.get("title") or ""
+        print(f"  ressource DVF : {titre} | {x.get('format')} | {x.get('filesize')} octets | {x.get('last_modified')}")
+        m = re.match(r"^\s*DVF\s+(20\d\d)\b", titre)
+        if m and "unique" not in titre.lower():
+            par_annee[int(m.group(1))] = x
+    return par_annee
+
+
+def lire_dvf(url: str, annee: int) -> list[dict]:
+    """Lit un fichier DVF national en continu et garde les ventes qui touchent nos codes postaux
+    (toutes les lignes de ces ventes : une vente peut déborder sur une commune voisine)."""
+    gardees, groupe, garde, courant = [], [], False, None
+    with requests.get(url, stream=True, timeout=(30, 600), headers=UA, allow_redirects=True) as r:
+        r.raise_for_status()
+        tampon = io.BufferedReader(r.raw, buffer_size=1 << 20)
+        flux = gzip.GzipFile(fileobj=tampon) if tampon.peek(2)[:2] == b"\x1f\x8b" else tampon
+        texte = io.TextIOWrapper(flux, encoding="utf-8-sig", newline="")
+        for l in csv.DictReader(texte):
+            if l.get("id_mutation") != courant:      # les lignes d'une même vente se suivent dans le fichier
+                if garde:
+                    gardees.extend(groupe)
+                groupe, garde, courant = [], False, l.get("id_mutation")
+            groupe.append(l)
+            if l.get("code_postal") in CODES_POSTAUX:
+                garde = True
+        if garde:
+            gardees.extend(groupe)
+    return gardees
+
+
+def telecharger_dvf(annee: int, ressource: dict) -> list[dict]:
+    urls = [ressource.get("url"), f"https://www.data.gouv.fr/fr/datasets/r/{ressource.get('id')}"]
+    derniere = None
+    for tentative in range(3):
+        for url in [u for u in urls if u]:
+            try:
+                return lire_dvf(url, annee)
+            except Exception as e:          # réseau, fichier tronqué, redirection…
+                derniere = e
+                print(f"  DVF {annee} : échec ({e}) sur {url}", file=sys.stderr)
+        time.sleep(5 * (tentative + 1))
+    raise RuntimeError(f"DVF {annee} : téléchargement impossible ({derniere})")
 
 
 def agreger_ventes(lignes: list[dict]) -> list[dict]:
@@ -184,13 +213,9 @@ def agreger_ventes(lignes: list[dict]) -> list[dict]:
         types = {_norm(l.get("type_local")) for l in lignes_m if l.get("type_local")}
         if "maison" not in types or types - {"maison", "dependance"}:
             continue  # pas de maison, ou lot mixte (appartement, local pro…) dont le prix serait trompeur
-        # prix : une valeur par disposition (la valeur est répétée sur chaque ligne)
-        valeurs = {}
-        for l in lignes_m:
-            v = _nombre(l.get("valeur_fonciere"))
-            if v and l.get("numero_disposition", "") not in valeurs:
-                valeurs[l.get("numero_disposition", "")] = v
-        prix = sum(valeurs.values())
+        # prix : la valeur foncière est répétée sur chaque ligne de la vente ; on additionne les valeurs DISTINCTES
+        # (une vente en plusieurs dispositions à prix différents donne bien le total, sans double compte)
+        prix = sum({v for v in (_nombre(l.get("valeur_fonciere")) for l in lignes_m) if v})
         if prix <= 0:
             continue
         maisons, vues = [], set()
@@ -232,13 +257,24 @@ def agreger_ventes(lignes: list[dict]) -> list[dict]:
     return sorted(ventes, key=lambda v: v["d"], reverse=True)
 
 
-def recuperer_ventes() -> list[dict]:
+def recuperer_ventes(ancien: dict) -> tuple[list[dict], str]:
+    """Renvoie (ventes, signature des fichiers). Les fichiers ne changent qu'en avril et en octobre :
+    si la signature est la même que la dernière fois, on réutilise les ventes déjà calculées."""
+    ressources = ressources_dvf()
+    if not ressources:
+        raise RuntimeError("aucun fichier DVF annuel trouvé dans le catalogue data.gouv.fr")
+    signature = hashlib.sha1(json.dumps(
+        [(a, r.get("id"), r.get("last_modified"), r.get("filesize")) for a, r in sorted(ressources.items())]
+    ).encode()).hexdigest()
+    if ancien.get("ventes") and ancien.get("ventes_source") == signature and not os.environ.get("FORCER_DVF"):
+        print("DVF : fichiers inchangés depuis la dernière mise à jour, ventes conservées.")
+        return ancien["ventes"], signature
     lignes = []
-    for annee in ANNEES_DVF:
-        l = telecharger_dvf(annee)
+    for annee, ressource in sorted(ressources.items()):
+        l = telecharger_dvf(annee, ressource)
         print(f"DVF {annee} : {len(l)} lignes pour nos codes postaux")
         lignes.extend(l)
-    return agreger_ventes(lignes)
+    return agreger_ventes(lignes), signature
 
 
 def main():
@@ -252,18 +288,19 @@ def main():
         sys.exit("Aucun point obtenu : données existantes conservées.")
 
     # Ventes DVF : un échec ne doit jamais bloquer la mise à jour des DPE ; on garde alors les ventes précédentes
-    ventes = None
     try:
-        ventes = recuperer_ventes()
+        ancien = json.loads(SORTIE.read_text(encoding="utf-8"))
+    except Exception:
+        ancien = {}
+    ventes, source = ancien.get("ventes", []), ancien.get("ventes_source", "")
+    try:
+        ventes, source = recuperer_ventes(ancien)
         if not ventes:
             raise RuntimeError("aucune vente trouvée")
         print(f"{len(ventes)} ventes de maisons (DVF)")
     except Exception as e:
         print(f"ATTENTION : ventes DVF non mises à jour ({e}). Les ventes précédentes sont conservées.", file=sys.stderr)
-        try:
-            ventes = json.loads(SORTIE.read_text(encoding="utf-8")).get("ventes", [])
-        except Exception:
-            ventes = []
+        ventes, source = ancien.get("ventes", []), ancien.get("ventes_source", "")  # signature inchangée : nouvel essai au prochain lancement
 
     SORTIE.parent.mkdir(parents=True, exist_ok=True)
     contenu = {
@@ -271,6 +308,7 @@ def main():
         "codes_postaux": CODES_POSTAUX,
         "points": points,
         "ventes": ventes,
+        "ventes_source": source,
     }
     SORTIE.write_text(json.dumps(contenu, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     print(f"{len(points)} maisons (adresses uniques) et {len(ventes)} ventes écrites dans {SORTIE}")
