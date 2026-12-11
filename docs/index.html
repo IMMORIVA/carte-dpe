@@ -24,7 +24,7 @@
   details.multi summary::after { content:"▾"; color:var(--muted); }
   details.multi[open] summary::after { content:"▴"; }
   .multi-liste { max-height:220px; overflow:auto; padding:2px 8px 8px; border-top:1px solid var(--line); }
-  .multi-effacer { display:inline-block; margin:6px 0 2px; font-size:12px; color:var(--accent); text-decoration:none; }
+  .multi-tous, .multi-aucun { display:inline-block; margin:6px 12px 2px 0; font-size:12px; color:var(--accent); text-decoration:none; }
   .raccourcis { display:flex; gap:12px; font-size:12px; margin-bottom:4px; }
   .raccourcis a, .seul { color:var(--accent); text-decoration:none; }
   .raccourcis a:hover, .seul:hover { text-decoration:underline; }
@@ -81,6 +81,11 @@
     </fieldset>
 
     <fieldset>
+      <legend>Période de construction</legend>
+      <div id="filtre-periode"></div>
+    </fieldset>
+
+    <fieldset>
       <legend>Ventes de maisons (DVF)</legend>
       <label class="lab"><input type="checkbox" id="vente-afficher"><span class="dot" style="background:#fff;border:3px solid #6a1b9a;width:15px;height:15px"></span>Afficher les ventes</label>
       <div id="vente-annee" style="margin-top:6px"></div>
@@ -106,7 +111,8 @@ const STATUTS = [
   { id: "flyer",  nom: "Flyer déposé",        couleur: "#fb8c00" },
   { id: "client", nom: "Déjà client",         couleur: "#2e7d32" },
   { id: "autre",  nom: "En vente dans une autre agence", couleur: "#1976d2" },
-  { id: "vendu",  nom: "Vendu",               couleur: "#d32f2f" }
+  { id: "vendu",  nom: "Vendu",               couleur: "#d32f2f" },
+  { id: "pasint", nom: "Pas intéressant (type de maison)", couleur: "#212121" }
 ];
 /* L'adresse du service de suivi vient de config.js (window.SUIVI_URL) */
 const SUIVI_URL = window.SUIVI_URL || "";
@@ -147,22 +153,21 @@ map.on("overlayadd", e => { if (e.name === NOM_CADASTRE) stockage("cadastre", "1
 map.on("overlayremove", e => { if (e.name === NOM_CADASTRE) stockage("cadastre", "0"); });
 const couche = L.layerGroup().addTo(map);
 const rendu = L.canvas({ padding: 0.5 });
-// Les ventes DVF sont dessinées sous les épingles des DPE
-map.createPane("ventes").style.zIndex = 390;
-const renduVentes = L.canvas({ pane: "ventes", padding: 0.5 });
+// Les ventes DVF partagent le même dessin (canvas) que les épingles, placées dessous : les deux restent cliquables
 const coucheVentes = L.layerGroup();
 let ventes = [];
 let indexVentes = new Map();   // "code postal|numéro" -> ventes à ce numéro
 const etatV = { afficher: false, annees: new Set() };   // ensemble vide = toutes les années
 
 /* Liste déroulante à choix multiples (cases à cocher). Aucune case cochée = pas de filtre. */
+const accepte = (set, v) => !set.aucun && (!set.size || set.has(v));
 function multiChoix(zone, options, texteTous, auChangement) {
-  const selection = new Set();
-  zone.innerHTML = '<details class="multi"><summary></summary><div class="multi-liste"><a href="#" class="multi-effacer">Tout effacer</a></div></details>';
+  const selection = new Set(); selection.aucun = false;
+  zone.innerHTML = '<details class="multi"><summary></summary><div class="multi-liste"><a href="#" class="multi-tous">Tout afficher</a><a href="#" class="multi-aucun">Tout masquer</a></div></details>';
   const resume = zone.querySelector("summary"), liste = zone.querySelector(".multi-liste");
   const majResume = () => {
     const noms = options.filter(o => selection.has(o.valeur)).map(o => o.nom || o.libelle);
-    resume.textContent = !noms.length ? texteTous : noms.length <= 2 ? noms.join(", ") : `${noms.length} sélectionnés`;
+    resume.textContent = selection.aucun ? "Aucune" : !noms.length ? texteTous : noms.length <= 2 ? noms.join(", ") : `${noms.length} sélectionnés`;
   };
   for (const o of options) {
     const l = document.createElement("label");
@@ -171,16 +176,43 @@ function multiChoix(zone, options, texteTous, auChangement) {
     liste.appendChild(l);
   }
   liste.addEventListener("change", ev => {
+    selection.aucun = false;
     ev.target.checked ? selection.add(ev.target.value) : selection.delete(ev.target.value);
     majResume(); auChangement(selection);
   });
-  zone.querySelector(".multi-effacer").addEventListener("click", ev => {
+  zone.querySelector(".multi-tous").addEventListener("click", ev => {
     ev.preventDefault();
-    selection.clear(); liste.querySelectorAll("input").forEach(i => { i.checked = false; });
+    selection.aucun = false; selection.clear(); liste.querySelectorAll("input").forEach(i => { i.checked = false; });
+    majResume(); auChangement(selection);
+  });
+  zone.querySelector(".multi-aucun").addEventListener("click", ev => {
+    ev.preventDefault();
+    selection.aucun = true; selection.clear(); liste.querySelectorAll("input").forEach(i => { i.checked = false; });
     majResume(); auChangement(selection);
   });
   majResume();
   return selection;
+}
+/* Périodes de construction proposées dans le filtre */
+const PERIODES = [
+  { id: "p1", nom: "Avant 1948" },
+  { id: "p2", nom: "1948 – 1974" },
+  { id: "p3", nom: "1975 – 2000" },
+  { id: "p4", nom: "2001 – aujourd'hui" },
+  { id: "p0", nom: "Non renseignée" }
+];
+// Classe une maison dans une période : année de construction si connue, sinon texte de la période du DPE
+// (« avant 1948 », « 1948-1974 », « 1975-1977 », … « 2013-2021 », « après 2021 »)
+function bucketPeriode(p) {
+  let annee = null;
+  if (p.y) annee = p.y;
+  else {
+    const t = String(p.p || "").toLowerCase();
+    const n = (t.match(/\d{4}/g) || []).map(Number);
+    if (n.length) annee = /avant/.test(t) ? n[0] - 1 : /apr[eè]s/.test(t) ? n[0] + 1 : n[0];
+  }
+  if (annee == null) return "p0";
+  return annee < 1948 ? "p1" : annee <= 1974 ? "p2" : annee <= 2000 ? "p3" : "p4";
 }
 function optionsAnnees(dates) {
   const nb = {};
@@ -193,7 +225,7 @@ let suivi = {};          // clé d'adresse -> { s: statut, n: notes, t: date, u:
 let connecte = false;
 let sale = false;        // vrai si un statut a changé : on redessine à la fermeture de la fenêtre
 // Au départ, seules les maisons grises (pas encore démarchées) sont affichées
-const etat = { statuts: new Set([""]), communes: new Set(), annees: new Set(), recent: false, texte: "" };
+const etat = { statuts: new Set([""]), communes: new Set(), annees: new Set(), periodes: new Set(), recent: false, texte: "" };
 
 /* ---------- Petits outils ---------- */
 function stockage(cle, valeur) {
@@ -207,7 +239,13 @@ function esc(s) {
 }
 function ligne(label, valeur) { return valeur ? `<b>${label} :</b> ${esc(valeur)}<br>` : ""; }
 function dateFr(iso) { const [y, m, d] = (iso || "").slice(0, 10).split("-"); return y ? `${d}/${m}/${y}` : ""; }
-function statutDe(p) { return (suivi[p.k] && suivi[p.k].s) || ""; }
+// Statut affiché : celui saisi à la main ; à défaut, « Vendu » (rouge) si une vente DVF est connue pour cette maison
+function statutDe(p) {
+  const s = (suivi[p.k] && suivi[p.k].s) || "";
+  if (s) return s;
+  if (p._v === undefined) p._v = (typeof venteDe === "function" && ventes.length && venteDe(p)) ? 1 : 0;
+  return p._v ? "vendu" : "";
+}
 function message(texte, classe) {
   const m = document.getElementById("suivi-msg"); m.textContent = texte || ""; m.className = classe || "";
 }
@@ -288,8 +326,8 @@ function contenuPopup(p, marqueur) {
       const r = await api({ action: "save", code: stockage("suivi_code"), cle: p.k, statut: statut, notes: ta.value, auteur: prenom });
       if (!r.ok) throw new Error(r.erreur || "erreur");
       suivi[p.k] = { s: statut, n: ta.value, t: r.t, u: prenom };
-      marqueur.setStyle({ fillColor: couleurDe(statut) });
-      etat.statuts.add(statut);      // la couleur choisie reste visible sur la carte
+      marqueur.setStyle({ fillColor: couleurDe(statutDe(p)) });
+      etat.statuts.add(statutDe(p));      // la couleur choisie reste visible sur la carte
       majCasesStatuts();
       sale = true;
       msg.className = "pied f-msg ok"; msg.innerHTML = "Enregistré ✓ " + info(suivi[p.k]);
@@ -317,23 +355,37 @@ function metres(a, b) {
 }
 function prixM2(v) { return v.s && v.n === 1 ? Math.round(v.p / v.s) : null; }
 
+const SANS_NUM = /^\d+\s*[A-Za-z]?\s+/;
+// Ventes à la même adresse (même numéro et code postal, rue qui ressemble, à moins de 250 m de la référence)
+function ventesMemeAdresse(cp, num, rueTexte, ref) {
+  const rue = motsRue(rueTexte);
+  if (num == null || !rue.size) return [];
+  return (indexVentes.get(cp + "|" + num) || []).filter(v =>
+    metres(ref, v) <= 250 && [...motsRue(v.a.replace(SANS_NUM, ""))].some(w => rue.has(w)));
+}
+function resumeVente(v) {
+  return `${euro(v.p)} · ${dateFr(v.d)}${v.s ? " · " + v.s + " m²" : ""}`;
+}
 function htmlVente(v) {
   const m2 = prixM2(v);
-  return `<div class="pop"><b>Vente du ${dateFr(v.d)}</b><br>
-    <b>Prix :</b> ${euro(v.p)}${m2 ? " (" + m2.toLocaleString("fr-FR") + " €/m² bâti)" : ""}<br>
+  const memes = ventesMemeAdresse(v.cp, v.u, v.a.replace(SANS_NUM, ""), v).sort((a, b) => b.d.localeCompare(a.d));
+  const derniere = !memes.length || memes[0] === v;
+  const autres = memes.filter(x => x !== v);
+  return `<div class="pop">
+    <div style="font-size:18px;font-weight:700">${euro(v.p)}</div>
+    <div style="color:#6b7280;margin-bottom:6px">${derniere ? "Dernière vente connue" : "Vente"} · ${dateFr(v.d)}</div>
+    <b>Surface bâtie (DVF) :</b> ${v.s ? v.s + " m²" : "non renseignée"}${m2 ? " · " + m2.toLocaleString("fr-FR") + " €/m²" : ""}<br>
     ${v.n > 1 ? `<b>Vente groupée :</b> ${v.n} maisons<br>` : ""}
-    ${v.s ? ligne("Surface bâtie", v.s + " m²") : ""}${v.r ? ligne("Pièces", v.r) : ""}${v.t ? ligne("Terrain", v.t + " m²") : ""}
+    ${v.r ? ligne("Pièces", v.r) : ""}${v.t ? ligne("Terrain", v.t + " m²") : ""}
     ${ligne("Adresse", [v.a, v.cp, v.c].filter(Boolean).join(" "))}
+    ${autres.length ? `<div class="zone"><b>Autres ventes à cette adresse :</b><br>${autres.map(x => esc(resumeVente(x))).join("<br>")}</div>` : ""}
     <div class="pied">Source : DVF (DGFiP). Prix net vendeur, hors frais.</div></div>`;
 }
 // Vente connue pour une maison de la carte : même numéro, même code postal, rue qui ressemble, à moins de 250 m
 function venteDe(p) {
   const m = repare(p.a).match(/^(\d+)\b(.*?)\s+\d{5}\b/);
   if (!m) return null;
-  const rue = motsRue(m[2]);
-  if (!rue.size) return null;
-  const cands = (indexVentes.get(p.cp + "|" + parseInt(m[1], 10)) || []).filter(v =>
-    metres(p, v) <= 250 && [...motsRue(v.a.replace(/^\d+\s*[A-Za-z]?\s+/, ""))].some(w => rue.has(w)));
+  const cands = ventesMemeAdresse(p.cp, parseInt(m[1], 10), m[2], p);
   cands.sort((a, b) => b.d.localeCompare(a.d));
   return cands[0] || null;
 }
@@ -346,12 +398,14 @@ function ligneVenteDpe(p) {
 function afficherVentes() {
   coucheVentes.clearLayers();
   if (!etatV.afficher) { map.removeLayer(coucheVentes); return; }
-  const liste = ventes.filter(v => !etatV.annees.size || etatV.annees.has(v.d.slice(0, 4)));
+  const liste = ventes.filter(v => accepte(etatV.annees, v.d.slice(0, 4)));
   for (const v of liste) {
-    L.circleMarker([v.lat, v.lon], { renderer: renduVentes, radius: 5, weight: 2.5, color: "#6a1b9a", fillColor: "#ffffff", fillOpacity: 0.9 })
+    L.circleMarker([v.lat, v.lon], { renderer: rendu, radius: 6, weight: 2.5, color: "#6a1b9a", fillColor: "#ffffff", fillOpacity: 0.95 })
+      .bindTooltip(resumeVente(v), { direction: "top", offset: [0, -4] })
       .bindPopup(() => htmlVente(v), { maxWidth: 300 }).addTo(coucheVentes);
   }
   coucheVentes.addTo(map);
+  coucheVentes.eachLayer(l => l.bringToBack());      // sous les épingles des DPE
   document.getElementById("vente-info").textContent =
     `${liste.length} vente(s) affichée(s). Source DVF, mise à jour en avril et en octobre.`;
 }
@@ -386,8 +440,9 @@ function afficher(ajusterVue) {
     const st = statutDe(p);
     compte[st] = (compte[st] || 0) + 1;
     return etat.statuts.has(st) &&
-      (!etat.communes.size || etat.communes.has(p.c)) &&
-      (!etat.annees.size || etat.annees.has(p.d.slice(0, 4))) &&
+      accepte(etat.communes, p.c) &&
+      accepte(etat.annees, p.d.slice(0, 4)) &&
+      accepte(etat.periodes, p.b) &&
       (!etat.recent || p.d >= limiteIso) &&
       (!t || (p.a + " " + ((suivi[p.k] || {}).n || "")).toLowerCase().includes(t));
   });
@@ -508,6 +563,11 @@ function initFiltres() {
     communes.map(c => ({ valeur: c, libelle: c })), "Toutes les communes", () => afficher(true));
   etat.annees = multiChoix(document.getElementById("filtre-annee"),
     optionsAnnees(points.map(p => p.d)), "Toutes les années", () => afficher(true));
+  const nbP = {};
+  for (const p of points) nbP[p.b] = (nbP[p.b] || 0) + 1;
+  etat.periodes = multiChoix(document.getElementById("filtre-periode"),
+    PERIODES.filter(x => nbP[x.id]).map(x => ({ valeur: x.id, libelle: `${x.nom} (${nbP[x.id]})`, nom: x.nom })),
+    "Toutes les périodes", () => afficher(true));
   document.getElementById("filtre-recent").addEventListener("change", ev => { etat.recent = ev.target.checked; afficher(false); });
   document.getElementById("recherche").addEventListener("input", ev => { etat.texte = ev.target.value; afficher(false); });
 }
@@ -520,6 +580,7 @@ fetch("data.json?v=" + Date.now())
     // Clé du suivi : l'adresse telle que publiée, sans accents ni ponctuation (avant nettoyage des communes)
     for (const p of points) p.k = repare(p.a).toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]/g, "");
     normaliserCommunes(points);
+    for (const p of points) p.b = bucketPeriode(p);
     const g = new Date(d.genere);
     document.getElementById("maj").textContent =
       "Mise à jour du " + g.toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" }) +
