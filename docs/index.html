@@ -77,7 +77,8 @@
     <fieldset>
       <legend>Année du DPE</legend>
       <div id="filtre-annee"></div>
-      <label class="lab" style="margin-top:8px"><input type="checkbox" id="filtre-recent"> Seulement les 30 derniers jours</label>
+      <label for="filtre-recent" style="display:block;margin-top:8px;font-weight:400;font-size:13px">DPE réalisés depuis :</label>
+      <select id="filtre-recent" style="width:100%;padding:5px;font-size:13px"><option value="0">Toute la période</option><option value="1">1 mois</option><option value="2">2 mois</option><option value="3">3 mois</option><option value="4">4 mois</option><option value="5">5 mois</option><option value="6">6 mois</option></select>
     </fieldset>
 
     <fieldset>
@@ -225,7 +226,7 @@ let suivi = {};          // clé d'adresse -> { s: statut, n: notes, t: date, u:
 let connecte = false;
 let sale = false;        // vrai si un statut a changé : on redessine à la fermeture de la fenêtre
 // Au départ, seules les maisons grises (pas encore démarchées) sont affichées
-const etat = { statuts: new Set([""]), communes: new Set(), annees: new Set(), periodes: new Set(), recent: false, texte: "" };
+const etat = { statuts: new Set([""]), communes: new Set(), annees: new Set(), periodes: new Set(), recent: 0, texte: "" };
 
 /* ---------- Petits outils ---------- */
 function stockage(cle, valeur) {
@@ -432,7 +433,7 @@ function initVentes() {
 /* ---------- Affichage ---------- */
 function afficher(ajusterVue) {
   couche.clearLayers();
-  const limite = new Date(); limite.setDate(limite.getDate() - 30);
+  const limite = new Date(); limite.setMonth(limite.getMonth() - (etat.recent || 0));
   const limiteIso = limite.toISOString().slice(0, 10);
   const t = etat.texte.trim().toLowerCase();
   const compte = {};
@@ -568,7 +569,7 @@ function initFiltres() {
   etat.periodes = multiChoix(document.getElementById("filtre-periode"),
     PERIODES.filter(x => nbP[x.id]).map(x => ({ valeur: x.id, libelle: `${x.nom} (${nbP[x.id]})`, nom: x.nom })),
     "Toutes les périodes", () => afficher(true));
-  document.getElementById("filtre-recent").addEventListener("change", ev => { etat.recent = ev.target.checked; afficher(false); });
+  document.getElementById("filtre-recent").addEventListener("change", ev => { etat.recent = parseInt(ev.target.value, 10); afficher(false); });
   document.getElementById("recherche").addEventListener("input", ev => { etat.texte = ev.target.value; afficher(false); });
 }
 
